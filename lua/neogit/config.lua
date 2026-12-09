@@ -138,6 +138,9 @@ end
 ---@field item NeogitConfigSignsIcon The icons to use for open and closed items
 ---@field section NeogitConfigSignsIcon The icons to use for open and closed sections
 
+---@class NeogitConfigTreesitter
+---@field determine_parser fun(lang: string?, source: string): string? The parser for a diff hunk, given the language detected from its file name and the hunk's text. nil skips highlighting
+
 ---@class NeogitConfigSection A section to show in the Neogit Status buffer, e.g. Staged/Unstaged/Untracked
 ---@field folded boolean Whether or not this section should be open or closed by default
 ---@field hidden boolean Whether or not this section should be shown
@@ -375,6 +378,7 @@ end
 ---@field initial_branch_name? string Default for new branch name prompts
 ---@field initial_branch_rename? string Default for rename branch prompt. If not set, the current branch name is used
 ---@field kind? WindowKind The default type of window neogit should open in
+---@field exit_if_last_buf? boolean
 ---@field floating? NeogitConfigFloating The floating window style
 ---@field disable_line_numbers? boolean Whether to disable line numbers
 ---@field disable_relative_line_numbers? boolean Whether to disable line numbers
@@ -395,8 +399,8 @@ end
 ---@field preview_buffer? NeogitConfigPopup Preview options
 ---@field popup? NeogitConfigPopup Set the default way of opening popups
 ---@field signs? NeogitConfigSigns Signs used for toggled regions
----@field integrations? { diffview: boolean, codediff: boolean, telescope: boolean, fzf_lua: boolean, mini_pick: boolean, snacks: boolean } Which integrations to enable
----@field diff_viewer? "diffview"|"codediff"|nil Which diff viewer to use (nil = auto-detect)
+---@field integrations? { diffview: boolean, codediff: boolean, diffbandit: boolean, telescope: boolean, fzf_lua: boolean, mini_pick: boolean, snacks: boolean } Which integrations to enable
+---@field diff_viewer? "diffview"|"codediff"|"diffbandit"|nil Which diff viewer to use (nil = auto-detect)
 ---@field sections? NeogitConfigSections
 ---@field ignored_settings? string[] Settings to never persist, format: "Filetype--cli-value", i.e. "NeogitCommitPopup--author"
 ---@field mappings? NeogitConfigMappings
@@ -404,6 +408,7 @@ end
 ---@field use_default_keymaps? boolean
 ---@field highlight? HighlightOptions
 ---@field treesitter_diff_highlight? boolean Apply syntax highlighting to diff hunks via treesitter
+---@field treesitter? NeogitConfigTreesitter
 ---@field word_diff_highlight? boolean Apply word-diff highlighting to diff hunks
 ---@field builders? { [string]: fun(builder: PopupBuilder) }
 ---@field hooks? { [NeogitHook]: fun(data: table?) }
@@ -417,6 +422,11 @@ function M.get_default_values()
     disable_context_highlighting = false,
     disable_signs = false,
     treesitter_diff_highlight = false,
+    treesitter = {
+      determine_parser = function(lang)
+        return lang
+      end,
+    },
     word_diff_highlight = true,
     prompt_force_push = true,
     prompt_amend_commit = true,
@@ -468,6 +478,7 @@ function M.get_default_values()
     sort_branches = "-committerdate",
     commit_order = "topo",
     kind = "tab",
+    exit_if_last_buf = false,
     floating = {
       relative = "editor",
       width = 0.8,
@@ -559,6 +570,7 @@ function M.get_default_values()
       telescope = nil,
       diffview = nil,
       codediff = nil,
+      diffbandit = nil,
       fzf_lua = nil,
       mini_pick = nil,
       snacks = nil,
@@ -884,7 +896,7 @@ function M.validate_config()
       return
     end
 
-    local valid_viewers = { "diffview", "codediff" }
+    local valid_viewers = { "diffview", "codediff", "diffbandit" }
     if not vim.tbl_contains(valid_viewers, config.diff_viewer) then
       err(
         "diff_viewer",
@@ -898,7 +910,8 @@ function M.validate_config()
   end
 
   local function validate_integrations()
-    local valid_integrations = { "diffview", "codediff", "telescope", "fzf_lua", "mini_pick", "snacks" }
+    local valid_integrations =
+      { "diffview", "codediff", "diffbandit", "telescope", "fzf_lua", "mini_pick", "snacks" }
     if not validate_type(config.integrations, "integrations", "table") or #config.integrations == 0 then
       return
     end
@@ -1237,6 +1250,9 @@ function M.validate_config()
     validate_type(config.disable_signs, "disable_signs", "boolean")
     validate_type(config.git_executable, "git_executable", "string")
     validate_type(config.telescope_sorter, "telescope_sorter", "function")
+    if validate_type(config.treesitter, "treesitter", "table") then
+      validate_type(config.treesitter.determine_parser, "treesitter.determine_parser", "function")
+    end
     validate_type(config.use_per_project_settings, "use_per_project_settings", "boolean")
     validate_type(config.remember_settings, "remember_settings", "boolean")
     validate_type(config.sort_branches, "sort_branches", "string")
@@ -1353,12 +1369,13 @@ function M.check_integration(name)
 end
 
 ---Returns the configured diff viewer, or auto-detects if not set
----@return string|nil The diff viewer to use ("diffview", "codediff"), or nil if none available
-function M.get_diff_viewer()
+---@param conflict? boolean Find a viewer for Neogit's conflict staging actions
+---@return string|nil
+function M.get_diff_viewer(conflict)
   local logger = require("neogit.logger")
   local viewer = M.values.diff_viewer
 
-  if viewer then
+  if viewer and not (conflict and viewer == "diffbandit") then
     -- Explicit choice - verify it's available
     if M.check_integration(viewer) then
       return viewer
